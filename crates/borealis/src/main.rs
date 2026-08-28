@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use portal::QuantumTunnelingHeaderExt;
 use quinn::crypto::rustls::QuicServerConfig;
 
 #[tokio::main]
@@ -58,5 +59,7 @@ async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
 async fn handle_request(
     (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
 ) -> Result<(), anyhow::Error> {
+    let header = recv.read_header().await?;
+
     Ok(())
 }

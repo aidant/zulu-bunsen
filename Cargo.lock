@@ -42,6 +42,7 @@ name = "borealis"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "portal",
  "quinn",
  "rustls",
  "tokio",
@@ -409,6 +410,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
+name = "portal"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,6 +530,7 @@ name = "ratt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "portal",
  "quinn",
  "rustls",
  "tokio",

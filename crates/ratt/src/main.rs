@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use portal::QuantumTunnelingHeader;
 use quinn::crypto::rustls::QuicClientConfig;
 
 #[tokio::main]
@@ -21,6 +22,16 @@ async fn main() -> Result<(), anyhow::Error> {
     let conn = endpoint.connect(server_addr, server_name)?.await?;
 
     let (mut send, mut recv) = conn.open_bi().await?;
+
+    let header = QuantumTunnelingHeader {
+        version: 1,
+        subject: portal::QuantumTunnelSubject::Http {
+            host: "httportal.internal".to_string(),
+            port: 443,
+        },
+    };
+
+    send.write_all(&header.to_vec()).await?;
 
     Ok(())
 }
