@@ -20,6 +20,7 @@ use tokio::{
     fs,
     io::{self, AsyncWriteExt},
 };
+use tracing::info;
 
 #[derive(Debug, Serialize, Parser)]
 #[clap(name = "borealis")]
@@ -70,6 +71,12 @@ struct Config {
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::FmtSubscriber::builder()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_env("RATT_LOG"))
+            .finish(),
+    )?;
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -143,7 +150,7 @@ fn get_config(cli: Cli) -> Result<Config, anyhow::Error> {
         .merge(FileAdapter::wrap(Toml::file("ratt.yaml")))
         .merge(FileAdapter::wrap(Toml::file("ratt.toml")))
         .merge(FileAdapter::wrap(Toml::file("ratt.json")))
-        .merge(FileAdapter::wrap(Env::prefixed("BOREALIS_")))
+        .merge(FileAdapter::wrap(Env::prefixed("RATT_")))
         .merge(FileAdapter::wrap(Serialized::defaults(cli)))
         .extract()?;
 
@@ -177,6 +184,7 @@ async fn start_client(
     let mut endpoint = quinn::Endpoint::client(client_addr)?;
     endpoint.set_default_client_config(client_config);
 
+    info!("connecting to {server_host} at {server_addr}");
     let conn = endpoint.connect(server_addr, &server_host)?.await?;
 
     let (mut send, mut recv) = conn.open_bi().await?;

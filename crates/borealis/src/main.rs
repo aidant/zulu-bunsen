@@ -12,10 +12,12 @@ use figment::{
 };
 use figment_file_provider_adapter::FileAdapter;
 use portal::QuantumTunnelingHeaderExt;
-use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{ApplicationClose, crypto::rustls::QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
+use tracing::{Instrument, debug_span, error, info, info_span};
+use tracing_subscriber::fmt::format::FmtSpan;
 
 #[derive(Debug, Serialize, Parser)]
 #[clap(name = "borealis")]
@@ -61,6 +63,13 @@ struct Config {
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::FmtSubscriber::builder()
+            .with_span_events(FmtSpan::FULL)
+            .with_env_filter(tracing_subscriber::EnvFilter::from_env("BOREALIS_LOG"))
+            .finish(),
+    )?;
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -167,13 +176,15 @@ async fn start_server(
     transport_config.max_concurrent_uni_streams(0_u8.into());
 
     let endpoint = quinn::Endpoint::server(server_config, addr)?;
+    info!("listening on {}", endpoint.local_addr()?);
 
     while let Some(conn) = endpoint.accept().await {
         let fut = handle_connection(conn);
         tokio::spawn(async move {
-            fut.await.unwrap();
-        })
-        .await?;
+            if let Err(e) = fut.await {
+                error!("connection failed: {}", e.to_string());
+            }
+        });
     }
 
     Ok(())
@@ -182,11 +193,28 @@ async fn start_server(
 async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
     let connection = conn.await?;
 
+    let span = debug_span!(
+        "connection",
+        remote = %connection.remote_address(),
+        protocol = %connection
+            .handshake_data().unwrap()
+            .downcast::<quinn::crypto::rustls::HandshakeData>().unwrap()
+            .protocol
+            .map_or_else(|| "<none>".into(), |x| String::from_utf8_lossy(&x).into_owned())
+    );
+
     async {
         loop {
             let stream = connection.accept_bi().await;
             let (send, recv) = match stream {
-                Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
+                Err(quinn::ConnectionError::ApplicationClosed(ApplicationClose {
+                    error_code,
+                    reason,
+                })) => {
+                    info!(
+                        "connection closed: {error_code} {reason}",
+                        reason = String::from_utf8_lossy(&reason)
+                    );
                     return Ok(());
                 }
                 Err(e) => {
@@ -196,13 +224,17 @@ async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
             };
 
             let fut = handle_request(send, recv);
-            tokio::spawn(async move {
-                fut.await.unwrap();
-            })
-            .await
-            .unwrap();
+            tokio::spawn(
+                async move {
+                    if let Err(e) = fut.await {
+                        error!("request failed: {}", e.to_string());
+                    }
+                }
+                .instrument(debug_span!("request")),
+            );
         }
     }
+    .instrument(span)
     .await?;
 
     Ok(())
