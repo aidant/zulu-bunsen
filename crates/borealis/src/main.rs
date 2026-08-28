@@ -1,29 +1,179 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    env::{current_dir, home_dir},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
 
+use anyhow::anyhow;
+use clap::{Parser, Subcommand};
+use figment::{
+    Figment,
+    providers::{Env, Format, Serialized, Toml},
+};
+use figment_file_provider_adapter::FileAdapter;
 use portal::QuantumTunnelingHeaderExt;
 use quinn::crypto::rustls::QuicServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+
+#[derive(Debug, Serialize, Parser)]
+#[clap(name = "borealis")]
+struct Cli {
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    host: Option<String>,
+
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    addr: Option<IpAddr>,
+
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    port: Option<u16>,
+
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    tls_cert: Option<String>,
+
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    tls_key: Option<String>,
+
+    #[command(subcommand)]
+    #[serde(skip)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Init,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    host: Option<String>,
+    addr: Option<IpAddr>,
+    port: Option<u16>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
-    let server_addr: SocketAddr = "127.0.0.1:3975".parse()?;
+    let cli = Cli::parse();
 
-    let mut server_crypto = rustls::ServerConfig::builder()
+    match cli.command {
+        Some(Command::Init) => {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+
+            fs::write(current_dir()?.join("tls_cert.pem"), cert.cert.pem()).await?;
+            fs::write(
+                current_dir()?.join("tls_key.pem"),
+                cert.signing_key.serialize_pem(),
+            )
+            .await?;
+
+            #[derive(Serialize)]
+            struct InitConfig {
+                host: &'static str,
+                addr: Ipv4Addr,
+                port: u16,
+                tls_cert_file: &'static str,
+                tls_key_file: &'static str,
+            }
+
+            fs::write(
+                current_dir()?.join("borealis.toml"),
+                toml::to_string_pretty(&InitConfig {
+                    host: "localhost",
+                    addr: Ipv4Addr::LOCALHOST,
+                    port: 3975,
+                    tls_cert_file: "./tls_cert.pem",
+                    tls_key_file: "./tls_key.pem",
+                })?,
+            )
+            .await?;
+
+            Ok(())
+        }
+        None => {
+            let config = get_config(cli)?;
+
+            let server_addr = SocketAddr::from((
+                config.addr.unwrap_or(IpAddr::from([127, 0, 0, 1])),
+                config.port.unwrap_or(3975),
+            ));
+
+            let tls_cert = config
+                .tls_cert
+                .ok_or(anyhow!("no value provided for tls_cert"))?;
+            let tls_key = config
+                .tls_key
+                .ok_or(anyhow!("no value provided for tls_key"))?;
+
+            start_server(server_addr, tls_cert, tls_key).await
+        }
+    }
+}
+
+fn get_config(cli: Cli) -> Result<Config, anyhow::Error> {
+    let mut figment = Figment::new();
+
+    if let Some(home_dir) = home_dir() {
+        figment = figment
+            .merge(FileAdapter::wrap(Toml::file(
+                home_dir.join(".config").join("borealis.yaml"),
+            )))
+            .merge(FileAdapter::wrap(Toml::file(
+                home_dir.join(".config").join("borealis.toml"),
+            )))
+            .merge(FileAdapter::wrap(Toml::file(
+                home_dir.join(".config").join("borealis.json"),
+            )))
+    }
+
+    let config: Config = figment
+        .merge(FileAdapter::wrap(Toml::file("borealis.yaml")))
+        .merge(FileAdapter::wrap(Toml::file("borealis.toml")))
+        .merge(FileAdapter::wrap(Toml::file("borealis.json")))
+        .merge(FileAdapter::wrap(Env::prefixed("BOREALIS_")))
+        .merge(FileAdapter::wrap(Serialized::defaults(cli)))
+        .extract()?;
+
+    Ok(config)
+}
+
+async fn start_server(
+    addr: SocketAddr,
+    tls_cert: String,
+    tls_key: String,
+) -> Result<(), anyhow::Error> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .unwrap();
+
+    let server_crypto = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(cert_chain, key_der)?;
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(tls_cert.as_bytes()).collect::<Result<Vec<_>, _>>()?,
+            PrivateKeyDer::from_pem_slice(tls_key.as_bytes())?,
+        )?;
 
     let mut server_config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
 
-    let transport_config = Arc::get_mut(&mut server_config.transport)?;
+    let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
 
-    let endpoint = quinn::Endpoint::server(server_config, server_addr)?;
+    let endpoint = quinn::Endpoint::server(server_config, addr)?;
 
     while let Some(conn) = endpoint.accept().await {
         let fut = handle_connection(conn);
         tokio::spawn(async move {
             fut.await.unwrap();
-        });
+        })
+        .await?;
     }
 
     Ok(())
@@ -35,7 +185,7 @@ async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
     async {
         loop {
             let stream = connection.accept_bi().await;
-            let stream = match stream {
+            let (send, recv) = match stream {
                 Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
                     return Ok(());
                 }
@@ -45,21 +195,28 @@ async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
                 Ok(s) => s,
             };
 
-            let fut = handle_request(stream);
+            let fut = handle_request(send, recv);
             tokio::spawn(async move {
                 fut.await.unwrap();
-            });
+            })
+            .await
+            .unwrap();
         }
     }
-    .await;
+    .await?;
 
     Ok(())
 }
 
 async fn handle_request(
-    (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
 ) -> Result<(), anyhow::Error> {
     let header = recv.read_header().await?;
+
+    println!("{:#?}", header);
+
+    send.write_all(b"hello world\n").await?;
 
     Ok(())
 }
