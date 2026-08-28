@@ -4,7 +4,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
-    let addr: SocketAddr = "127.0.0.1:3975".parse()?;
+    let server_addr: SocketAddr = "127.0.0.1:3975".parse()?;
 
     let mut server_crypto = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -16,7 +16,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let transport_config = Arc::get_mut(&mut server_config.transport)?;
     transport_config.max_concurrent_uni_streams(0_u8.into());
 
-    let endpoint = quinn::Endpoint::server(server_config, addr)?;
+    let endpoint = quinn::Endpoint::server(server_config, server_addr)?;
 
     while let Some(conn) = endpoint.accept().await {
         let fut = handle_connection(conn);

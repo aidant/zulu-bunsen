@@ -520,6 +520,9 @@ dependencies = [
 name = "ratt"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "quinn",
+ "rustls",
  "tokio",
 ]
 
