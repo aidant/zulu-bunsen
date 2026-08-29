@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use clap::{Parser, Subcommand};
 use figment::{
     Figment,
-    providers::{Env, Format, Serialized, Toml},
+    providers::{Env, Format, Json, Serialized, Toml, Yaml},
 };
 use figment_file_provider_adapter::FileAdapter;
 use portal::QuantumTunnelingHeaderExt;
@@ -16,7 +16,7 @@ use quinn::{ApplicationClose, crypto::rustls::QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tracing::{Instrument, debug_span, error, info, info_span};
+use tracing::{Instrument, debug, debug_span, error, info};
 use tracing_subscriber::fmt::format::FmtSpan;
 
 #[derive(Debug, Serialize, Parser)]
@@ -131,21 +131,21 @@ fn get_config(cli: Cli) -> Result<Config, anyhow::Error> {
 
     if let Some(home_dir) = home_dir() {
         figment = figment
-            .merge(FileAdapter::wrap(Toml::file(
+            .merge(FileAdapter::wrap(Yaml::file(
                 home_dir.join(".config").join("borealis.yaml"),
             )))
             .merge(FileAdapter::wrap(Toml::file(
                 home_dir.join(".config").join("borealis.toml"),
             )))
-            .merge(FileAdapter::wrap(Toml::file(
+            .merge(FileAdapter::wrap(Json::file(
                 home_dir.join(".config").join("borealis.json"),
             )))
     }
 
     let config: Config = figment
-        .merge(FileAdapter::wrap(Toml::file("borealis.yaml")))
+        .merge(FileAdapter::wrap(Yaml::file("borealis.yaml")))
         .merge(FileAdapter::wrap(Toml::file("borealis.toml")))
-        .merge(FileAdapter::wrap(Toml::file("borealis.json")))
+        .merge(FileAdapter::wrap(Json::file("borealis.json")))
         .merge(FileAdapter::wrap(Env::prefixed("BOREALIS_")))
         .merge(FileAdapter::wrap(Serialized::defaults(cli)))
         .extract()?;
@@ -193,15 +193,16 @@ async fn start_server(
 async fn handle_connection(conn: quinn::Incoming) -> Result<(), anyhow::Error> {
     let connection = conn.await?;
 
-    let span = debug_span!(
-        "connection",
-        remote = %connection.remote_address(),
-        protocol = %connection
-            .handshake_data().unwrap()
-            .downcast::<quinn::crypto::rustls::HandshakeData>().unwrap()
-            .protocol
-            .map_or_else(|| "<none>".into(), |x| String::from_utf8_lossy(&x).into_owned())
-    );
+    let protocol = connection
+        .handshake_data()
+        .as_ref()
+        .and_then(|hd| hd.downcast_ref::<quinn::crypto::rustls::HandshakeData>())
+        .and_then(|hd| hd.protocol.as_ref())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_else(|| "<unknown>".into());
+
+    let span =
+        debug_span!("connection", remote = %connection.remote_address(), protocol = %protocol);
 
     async {
         loop {
@@ -246,7 +247,7 @@ async fn handle_request(
 ) -> Result<(), anyhow::Error> {
     let header = recv.read_header().await?;
 
-    println!("{:#?}", header);
+    debug!("{:#?}", header);
 
     send.write_all(b"hello world\n").await?;
 

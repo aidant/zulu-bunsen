@@ -2,14 +2,13 @@ use std::{
     env::{current_dir, home_dir},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    usize,
 };
 
 use anyhow::anyhow;
 use clap::{Parser, Subcommand};
 use figment::{
     Figment,
-    providers::{Env, Format, Serialized, Toml},
+    providers::{Env, Format, Json, Serialized, Toml, Yaml},
 };
 use figment_file_provider_adapter::FileAdapter;
 use portal::QuantumTunnelingHeader;
@@ -23,7 +22,7 @@ use tokio::{
 use tracing::info;
 
 #[derive(Debug, Serialize, Parser)]
-#[clap(name = "borealis")]
+#[clap(name = "ratt")]
 struct Cli {
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
@@ -135,21 +134,21 @@ fn get_config(cli: Cli) -> Result<Config, anyhow::Error> {
 
     if let Some(home_dir) = home_dir() {
         figment = figment
-            .merge(FileAdapter::wrap(Toml::file(
+            .merge(FileAdapter::wrap(Yaml::file(
                 home_dir.join(".config").join("ratt.yaml"),
             )))
             .merge(FileAdapter::wrap(Toml::file(
                 home_dir.join(".config").join("ratt.toml"),
             )))
-            .merge(FileAdapter::wrap(Toml::file(
+            .merge(FileAdapter::wrap(Json::file(
                 home_dir.join(".config").join("ratt.json"),
             )))
     }
 
     let config: Config = figment
-        .merge(FileAdapter::wrap(Toml::file("ratt.yaml")))
+        .merge(FileAdapter::wrap(Yaml::file("ratt.yaml")))
         .merge(FileAdapter::wrap(Toml::file("ratt.toml")))
-        .merge(FileAdapter::wrap(Toml::file("ratt.json")))
+        .merge(FileAdapter::wrap(Json::file("ratt.json")))
         .merge(FileAdapter::wrap(Env::prefixed("RATT_")))
         .merge(FileAdapter::wrap(Serialized::defaults(cli)))
         .extract()?;
@@ -197,7 +196,7 @@ async fn start_client(
         },
     };
 
-    send.write_all(&header.to_vec()).await?;
+    send.write_all(&header.to_vec()?).await?;
     send.finish()?;
 
     let resp = recv.read_to_end(usize::MAX).await?;
