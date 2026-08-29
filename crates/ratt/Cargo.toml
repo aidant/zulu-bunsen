@@ -10,6 +10,7 @@ figment = { workspace = true }
 figment_file_provider_adapter = { workspace = true }
 portal = { workspace = true }
 quinn = { workspace = true }
+rcgen = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

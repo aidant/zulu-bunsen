@@ -972,6 +972,7 @@ dependencies = [
  "figment_file_provider_adapter",
  "portal",
  "quinn",
+ "rcgen",
  "rustls",
  "serde",
  "tokio",

@@ -14,6 +14,7 @@ use figment_file_provider_adapter::FileAdapter;
 use portal::QuantumTunnelingHeaderExt;
 use quinn::{ApplicationClose, crypto::rustls::QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::server::WebPkiClientVerifier;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{Instrument, debug, debug_span, error, info};
@@ -24,23 +25,27 @@ use tracing_subscriber::fmt::format::FmtSpan;
 struct Cli {
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
-    host: Option<String>,
+    server_host: Option<String>,
 
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
-    addr: Option<IpAddr>,
+    server_addr: Option<IpAddr>,
 
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
-    port: Option<u16>,
+    server_port: Option<u16>,
 
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
-    tls_cert: Option<String>,
+    tls_server_cert: Option<String>,
 
     #[arg(long, value_parser)]
     #[serde(skip_serializing_if = "std::option::Option::is_none")]
-    tls_key: Option<String>,
+    tls_server_key: Option<String>,
+
+    #[arg(long, value_parser)]
+    #[serde(skip_serializing_if = "std::option::Option::is_none")]
+    tls_client_cert: Option<String>,
 
     #[command(subcommand)]
     #[serde(skip)]
@@ -54,11 +59,12 @@ enum Command {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Config {
-    host: Option<String>,
-    addr: Option<IpAddr>,
-    port: Option<u16>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
+    server_host: Option<String>,
+    server_addr: Option<IpAddr>,
+    server_port: Option<u16>,
+    tls_server_cert: Option<String>,
+    tls_server_key: Option<String>,
+    tls_client_cert: Option<String>,
 }
 
 #[tokio::main]
@@ -76,30 +82,32 @@ async fn main() -> Result<(), anyhow::Error> {
         Some(Command::Init) => {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
 
-            fs::write(current_dir()?.join("tls_cert.pem"), cert.cert.pem()).await?;
+            fs::write(current_dir()?.join("tls_server_cert.pem"), cert.cert.pem()).await?;
             fs::write(
-                current_dir()?.join("tls_key.pem"),
+                current_dir()?.join("tls_server_key.pem"),
                 cert.signing_key.serialize_pem(),
             )
             .await?;
 
             #[derive(Serialize)]
             struct InitConfig {
-                host: &'static str,
-                addr: Ipv4Addr,
-                port: u16,
-                tls_cert_file: &'static str,
-                tls_key_file: &'static str,
+                server_host: &'static str,
+                server_addr: Ipv4Addr,
+                server_port: u16,
+                tls_server_cert_file: &'static str,
+                tls_server_key_file: &'static str,
+                tls_client_cert_file: &'static str,
             }
 
             fs::write(
                 current_dir()?.join("borealis.toml"),
                 toml::to_string_pretty(&InitConfig {
-                    host: "localhost",
-                    addr: Ipv4Addr::LOCALHOST,
-                    port: 3975,
-                    tls_cert_file: "./tls_cert.pem",
-                    tls_key_file: "./tls_key.pem",
+                    server_host: "localhost",
+                    server_addr: Ipv4Addr::LOCALHOST,
+                    server_port: 3975,
+                    tls_server_cert_file: "./tls_server_cert.pem",
+                    tls_server_key_file: "./tls_server_key.pem",
+                    tls_client_cert_file: "./tls_client_cert.pem",
                 })?,
             )
             .await?;
@@ -110,18 +118,27 @@ async fn main() -> Result<(), anyhow::Error> {
             let config = get_config(cli)?;
 
             let server_addr = SocketAddr::from((
-                config.addr.unwrap_or(IpAddr::from([127, 0, 0, 1])),
-                config.port.unwrap_or(3975),
+                config.server_addr.unwrap_or(IpAddr::from([127, 0, 0, 1])),
+                config.server_port.unwrap_or(3975),
             ));
 
-            let tls_cert = config
-                .tls_cert
-                .ok_or(anyhow!("no value provided for tls_cert"))?;
-            let tls_key = config
-                .tls_key
-                .ok_or(anyhow!("no value provided for tls_key"))?;
+            let tls_server_cert = config
+                .tls_server_cert
+                .ok_or(anyhow!("no value provided for tls_server_cert"))?;
+            let tls_server_key = config
+                .tls_server_key
+                .ok_or(anyhow!("no value provided for tls_server_key"))?;
+            let tls_client_cert = config
+                .tls_client_cert
+                .ok_or(anyhow!("no value provided for tls_client_cert"))?;
 
-            start_server(server_addr, tls_cert, tls_key).await
+            start_server(
+                server_addr,
+                tls_server_cert,
+                tls_server_key,
+                tls_client_cert,
+            )
+            .await
         }
     }
 }
@@ -154,19 +171,44 @@ fn get_config(cli: Cli) -> Result<Config, anyhow::Error> {
 }
 
 async fn start_server(
-    addr: SocketAddr,
-    tls_cert: String,
-    tls_key: String,
+    server_addr: SocketAddr,
+    tls_server_cert: String,
+    tls_server_key: String,
+    tls_client_cert: String,
 ) -> Result<(), anyhow::Error> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .unwrap();
 
+    let client_certs = CertificateDer::pem_slice_iter(tls_client_cert.as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if client_certs.is_empty() {
+        return Err(anyhow!(
+            "no client certificates provided for tls_client_cert"
+        ));
+    }
+
+    let mut client_cert_roots = rustls::RootCertStore::empty();
+
+    for cert in &client_certs {
+        client_cert_roots.add(cert.clone())?;
+    }
+
+    info!(
+        "client authentication enabled: trusting {} client certificate(s)",
+        client_certs.len()
+    );
+
+    let client_cert_verifier =
+        WebPkiClientVerifier::builder(Arc::new(client_cert_roots)).build()?;
+
     let server_crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+        .with_client_cert_verifier(client_cert_verifier)
         .with_single_cert(
-            CertificateDer::pem_slice_iter(tls_cert.as_bytes()).collect::<Result<Vec<_>, _>>()?,
-            PrivateKeyDer::from_pem_slice(tls_key.as_bytes())?,
+            CertificateDer::pem_slice_iter(tls_server_cert.as_bytes())
+                .collect::<Result<Vec<_>, _>>()?,
+            PrivateKeyDer::from_pem_slice(tls_server_key.as_bytes())?,
         )?;
 
     let mut server_config =
@@ -175,7 +217,7 @@ async fn start_server(
     let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
 
-    let endpoint = quinn::Endpoint::server(server_config, addr)?;
+    let endpoint = quinn::Endpoint::server(server_config, server_addr)?;
     info!("listening on {}", endpoint.local_addr()?);
 
     while let Some(conn) = endpoint.accept().await {
